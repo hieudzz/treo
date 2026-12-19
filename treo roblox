@@ -11,6 +11,22 @@ CLEAR_CACHE=1
 SWAP=1
 ZRAM_MB=2048
 
+# --- giam nong / hao tai nguyen ---
+LOW_BRIGHT=1          # 1 = ha do sang xuong thap nhat (tu khoi phuc khi thoat)
+MUTE=1                # 1 = tat am luong media
+
+# --- mang ---
+NET_CHECK=1           # 1 = kiem tra mang, mat mang thi khong restart bay
+STAGGER_GAP=15        # giay cho them giua cac app khi mang vua co lai
+RECOVER_WINDOW=300    # trong bao lau sau khi co mang thi gian lich mo app
+RECOVER_GRACE=60      # sau khi co mang, bo qua loi heartbeat trong N giay
+
+# --- thong ke / log ---
+LOG_FILE="/sdcard/treo_log.csv"   # de rong "" de tat log
+LOG_SAMPLE_EVERY=300              # ghi 1 dong SAMPLE moi N giay
+SPARK_EVERY=180                   # lay 1 diem do RAM moi N giay
+SPARK_W=40                        # so diem tren bieu do RAM
+
 ST=/data/local/tmp/treo_state
 # (tuy chon) ep ten tay: moi dong "ten.package tenroblox"
 UNAME_FILE=/data/local/tmp/treo_names.txt
@@ -22,7 +38,7 @@ if [ -z "$PKGS" ]; then
 fi
 
 mkdir -p "$ST"
-rm -f "$ST"/*.st "$ST"/*.rc "$ST"/*.mem "$ST"/*.hbm "$ST"/*.lt "$ST"/*.nm "$ST"/*.un
+rm -f "$ST"/*.st "$ST"/*.rc "$ST"/*.mem "$ST"/*.hbm "$ST"/*.lt "$ST"/*.nm "$ST"/*.un "$ST"/*.on
 printf "\n\n\n\n\n" > "$ST/events"
 
 # === MAU & KY TU KHUNG ===
@@ -44,6 +60,12 @@ S0=$(printf "\342\240\213"); S1=$(printf "\342\240\231"); S2=$(printf "\342\240\
 S3=$(printf "\342\240\270"); S4=$(printf "\342\240\274"); S5=$(printf "\342\240\264")
 S6=$(printf "\342\240\246"); S7=$(printf "\342\240\247"); S8=$(printf "\342\240\207")
 S9=$(printf "\342\240\217")
+
+# sparkline (8 muc) va mui ten
+SG0=$(printf "\342\226\201"); SG1=$(printf "\342\226\202"); SG2=$(printf "\342\226\203")
+SG3=$(printf "\342\226\204"); SG4=$(printf "\342\226\205"); SG5=$(printf "\342\226\206")
+SG6=$(printf "\342\226\207"); SG7=$(printf "\342\226\210")
+AU=$(printf "\342\206\221"); AD=$(printf "\342\206\223"); AF=$(printf "\342\206\222")
 
 # === TOI UU HE THONG ===
 settings put global window_animation_scale 0
@@ -104,6 +126,14 @@ sn() {
     if [ -n "$RV" ]; then SNV=$RV; fi
 }
 
+# ghi 1 dong CSV: logcsv <package> <su_kien> [rss_mb]
+logcsv() {
+    if [ -z "$LOG_FILE" ]; then return 0; fi
+    lu=""
+    if [ -f "$ST/$1.un" ]; then read -r lu < "$ST/$1.un"; fi
+    echo "$(date '+%Y-%m-%d %H:%M:%S'),$1,$lu,$2,$3,${MA:-},${TEMPC:-}" >> "$LOG_FILE" 2>/dev/null
+}
+
 # lay ten user Roblox cua package $1 (in ra stdout, rong neu khong thay)
 user_of() {
     uo=""
@@ -138,6 +168,51 @@ meminfo() {
     done < /proc/meminfo
 }
 
+# nhiet do pin -> TEMPC (vd 38.5), TEMPT (do x10, vd 385)
+read_temp() {
+    tv=""
+    if [ -r "$TEMP_FILE" ]; then read -r tv < "$TEMP_FILE"; fi
+    case "$tv" in
+        ''|*[!0-9]*) TEMPC=""; TEMPT=0 ;;
+        *)
+            if [ $tv -ge 1000 ]; then tv=$((tv/100))
+            elif [ $tv -lt 100 ]; then tv=$((tv*10))
+            fi
+            TEMPT=$tv
+            TEMPC="$((tv/10)).$((tv%10))"
+            ;;
+    esac
+}
+
+# fmtdur <giay> -> $FD (vd 12m05s, 3h12m, 1d03h)
+fmtdur() {
+    fs=$1
+    if [ $fs -lt 0 ]; then fs=0; fi
+    if [ $fs -ge 86400 ]; then
+        FD=$(printf "%dd%02dh" $((fs/86400)) $((fs%86400/3600)))
+    elif [ $fs -ge 3600 ]; then
+        FD=$(printf "%dh%02dm" $((fs/3600)) $((fs%3600/60)))
+    else
+        FD=$(printf "%dm%02ds" $((fs/60)) $((fs%60)))
+    fi
+}
+
+net_ok() {
+    ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1
+}
+
+mute_all() {
+    media volume --stream 3 --set 0 >/dev/null 2>&1 || cmd media_session volume --stream 3 --set 0 >/dev/null 2>&1
+}
+
+cleanup() {
+    printf "%s" "$CUR"
+    if [ "$LOW_BRIGHT" = "1" ]; then
+        case "$OLD_BR" in ''|*[!0-9]*) ;; *) settings put system screen_brightness "$OLD_BR" ;; esac
+        case "$OLD_BM" in ''|*[!0-9]*) ;; *) settings put system screen_brightness_mode "$OLD_BM" ;; esac
+    fi
+}
+
 # bar <phan_tram> <do_rong>  ->  $bf (day) $be (trong)
 bar() {
     bn=$(( $1 * $2 / 100 ))
@@ -160,16 +235,33 @@ frame() {
     xupf=$(printf "%02d:%02d:%02d" $((xup/3600)) $((xup%3600/60)) $((xup%60)))
     xclk=$(date +%H:%M:%S)
 
-    xnup=0
+    # --- thong ke tong ---
+    xnup=0; xtc=0; xon=0
     for xp in $PKGS; do
         rd "$ST/$xp.st" DOWN
         if [ "$RV" = "ONLINE" ]; then xnup=$((xnup+1)); fi
+        rd "$ST/$xp.rc" 0; xtc=$((xtc+${RV:-0}))
+        rd "$ST/$xp.on" 0; xon=$((xon+${RV:-0}))
     done
+    xtot=$((xup*total))
+    if [ $xtot -gt 0 ]; then xavg=$((xon*100/xtot)); else xavg=0; fi
+    if [ $xavg -gt 100 ]; then xavg=100; fi
+    if [ $xavg -ge 95 ]; then xavc=$GR
+    elif [ $xavg -ge 80 ]; then xavc=$YE
+    else xavc=$RD
+    fi
+    if [ $xtc -eq 0 ]; then xcrc=$GR; else xcrc=$YE; fi
 
     if [ $xnup -eq $total ]; then xanc=$GR
     elif [ $xnup -eq 0 ]; then xanc=$RD
     else xanc=$YE
     fi
+
+    case "$NETST" in
+        OK)   xnec=$GR ;;
+        DOWN) xnec=$RD ;;
+        *)    xnec=$D ;;
+    esac
 
     meminfo
     if [ $MT -gt 0 ]; then xused=$(( (MT-MA)*100/MT )); else xused=0; fi
@@ -179,7 +271,50 @@ frame() {
     fi
     bar $xused 20; rbf=$bf; rbe=$be
 
-    # dem nguoc lan kiem tra tiep theo
+    # --- sparkline RAM ---
+    smn=999; smx=0; xcnt=0; xfirst=0; xlast=0
+    for xv in $HLIST; do
+        xcnt=$((xcnt+1))
+        if [ $xcnt -eq 1 ]; then xfirst=$xv; fi
+        xlast=$xv
+        if [ $xv -lt $smn ]; then smn=$xv; fi
+        if [ $xv -gt $smx ]; then smx=$xv; fi
+    done
+    xspk=""
+    if [ $xcnt -gt 0 ]; then
+        xr=$((smx-smn))
+        if [ $xr -lt 5 ]; then xr=5; fi
+        for xv in $HLIST; do
+            xlv=$(( (xv-smn)*7/xr ))
+            if [ $xlv -gt 7 ]; then xlv=7; fi
+            eval "xg=\$SG$xlv"
+            xspk="$xspk$xg"
+        done
+        xd=$((xlast-xfirst))
+        if [ $xcnt -lt 3 ]; then xar=$AF; xac=$D
+        elif [ $xd -ge 5 ]; then xar=$AU; xac=$RD
+        elif [ $xd -le -5 ]; then xar=$AD; xac=$GR
+        else xar=$AF; xac=$D
+        fi
+    else
+        smn="--"; smx="--"; xar=$AF; xac=$D
+    fi
+    xpad=$((SPARK_W-xcnt))
+    xspp=""
+    if [ $xpad -gt 0 ]; then xspp=$(printf "%${xpad}s" ""); fi
+
+    # --- nhiet do ---
+    if [ -n "$TEMPC" ]; then
+        xtmp="${TEMPC}C"
+        if [ ${TEMPT:-0} -lt 400 ]; then xtcl=$GR
+        elif [ ${TEMPT:-0} -lt 450 ]; then xtcl=$YE
+        else xtcl=$RD
+        fi
+    else
+        xtmp="--"; xtcl=$D
+    fi
+
+    # --- dem nguoc lan kiem tra tiep theo ---
     if [ -n "$CD" ] && [ ${NT:-0} -gt 0 ]; then
         xnp=$(( (NT-CD)*100/NT )); xnc=$CY
         xcdt="tiep theo sau ${CD}s"
@@ -189,7 +324,7 @@ frame() {
     fi
     bar $xnp 20; nbf=$bf; nbe=$be
 
-    # spinner + mau phase
+    # --- spinner + mau phase ---
     eval "xsp=\$S$((FR%10))"
     case "$PHASE" in
         "GIAM SAT") xpc=$GR ;;
@@ -201,12 +336,13 @@ frame() {
     echo "$TOP"
     row "${B}${MG}${DIA}${N} ${B}${WH}ROBLOX AFK MANAGER${N}$(printf "%13s" "")${D}${xclk}${N}$(printf "%12s" "")${B}${xpc}${xsp}${N} ${B}${xpc}${xph}${N}" 64
     echo "$SEP"
-    row "${D}UPTIME${N} ${B}${WH}${xupf}${N}    ${D}APPS${N} ${B}${xanc}$(printf "%-5s" "${xnup}/${total}")${N}" 29
+    row "${D}UPTIME${N} ${B}${WH}${xupf}${N}   ${D}APPS${N} ${B}${xanc}$(printf "%-5s" "${xnup}/${total}")${N}   ${D}CRASH${N} ${B}${xcrc}$(printf "%-4s" "$xtc")${N}   ${D}UP${N} ${B}${xavc}$(printf "%4s" "${xavg}%")${N}   ${D}NET${N} ${B}${xnec}$(printf "%-4s" "$NETST")${N}" 62
     row "${D}RAM${N}  ${D}[${N}${xbc}${rbf}${N}${D}${rbe}]${N}  ${xbc}$(printf "%3s%%" "$xused")${N}  ${D}FREE${N} ${B}${WH}$(printf "%5s" "$MA")${N} ${D}/${N} ${WH}$(printf "%5s" "$MT")${N} ${D}MB${N}" 56
-    row "${D}SWAP${N} ${WH}$(printf "%-11.11s" "$SWAPINFO")${N}   ${D}CACHE${N} ${WH}$(printf "%-3s" "$CC")${N}   ${D}HB${N} ${WH}$(printf "%-5s" "${HB_TIMEOUT}s")${N}   ${D}JOIN${N} ${WH}$(printf "%-3s" "$JN")${N}" 50
+    row "${D}TREND${N}  ${CY}${xspp}${xspk}${N}  ${WH}$(printf "%3s-%3s%%" "$smn" "$smx")${N} ${xac}${xar}${N}" 59
+    row "${D}SWAP${N} ${WH}$(printf "%-11.11s" "$SWAPINFO")${N}   ${D}CACHE${N} ${WH}$(printf "%-3s" "$CC")${N}   ${D}HB${N} ${WH}$(printf "%-5s" "${HB_TIMEOUT}s")${N}   ${D}JOIN${N} ${WH}$(printf "%-3s" "$JN")${N}   ${D}TEMP${N} ${xtcl}$(printf "%-5.5s" "$xtmp")${N}" 63
     row "${D}NOW${N}   ${B}${CY}$(printf "%-58.58s" "$ACT")${N}" 64
     echo "$SEP"
-    row "${D}$(printf "%-2s  %-22s  %-10s  %7s  %-10s  %3s" "#" "ACCOUNT" "STATE" "RSS" "HEARTBEAT" "RST")${N}" 64
+    row "${D}$(printf "%-2s %-20s %-9s %6s %-7s %6s %4s %3s" "#" "ACCOUNT" "STATE" "RSS" "HB" "LIFE" "UP" "RST")${N}" 64
 
     xix=0
     for xp in $PKGS; do
@@ -215,13 +351,14 @@ frame() {
         rd "$ST/$xp.un" ""; if [ -n "$RV" ]; then xnm=$RV; fi
         rd "$ST/$xp.st" DOWN; xst=$RV
         case "$xst" in
-            ONLINE) xsc=$GR ;;
-            DOWN)   xsc=$RD ;;
-            *)      xsc=$YE ;;
+            ONLINE)   xsc=$GR; xsd=ONLINE ;;
+            DOWN)     xsc=$RD; xsd=DOWN ;;
+            STARTING) xsc=$YE; xsd=LOADING ;;
+            *)        xsc=$YE; xsd=$xst ;;
         esac
 
         rd "$ST/$xp.mem" ""; xmem=$RV
-        if [ -n "$xmem" ]; then xmt=$(printf "%4s MB" "$xmem"); else xmt=$(printf "%7s" "-"); fi
+        if [ -n "$xmem" ]; then xmt=$(printf "%4sMB" "$xmem"); else xmt=$(printf "%6s" "-"); fi
 
         rd "$ST/$xp.hbm" ""; xm=$RV
         rd "$ST/$xp.lt" 0; xl=$RV
@@ -230,21 +367,37 @@ frame() {
         elif [ $xm -ge ${xl:-0} ]; then
             xa=$((xnow-xm))
             xhbt="OK ${xa}s"
-            if [ $xa -gt $HB_TIMEOUT ]; then xhbt="STALE ${xa}s"; xhc=$RD
+            if [ $xa -gt $HB_TIMEOUT ]; then xhbt="!${xa}s"; xhc=$RD
             elif [ $xa -gt 90 ]; then xhc=$YE
             else xhc=$GR
             fi
         else
             xa=$((xnow-${xl:-0}))
             if [ -n "$JOIN_URI" ] && [ $xa -gt $HB_TIMEOUT ]; then
-                xhbt="STALE ${xa}s"; xhc=$RD
+                xhbt="!${xa}s"; xhc=$RD
             else
                 xhbt="waiting"; xhc=$YE
             fi
         fi
 
+        # thoi gian song (tu lan mo gan nhat)
+        if [ "$xst" = "ONLINE" ] && [ ${xl:-0} -gt 0 ]; then
+            fmtdur $((xnow-xl)); xlife=$FD
+        else
+            xlife="-"
+        fi
+
+        # ty le uptime tu luc script chay
+        rd "$ST/$xp.on" 0; xo=$RV
+        if [ $xup -gt 0 ]; then xpu=$((xo*100/xup)); else xpu=0; fi
+        if [ $xpu -gt 100 ]; then xpu=100; fi
+        if [ $xpu -ge 95 ]; then xuc=$GR
+        elif [ $xpu -ge 80 ]; then xuc=$YE
+        else xuc=$RD
+        fi
+
         rd "$ST/$xp.rc" 0; xrc=$RV
-        row "$(printf "%-2s" "$xix")  $(printf "%-22.22s" "$xnm")  ${xsc}${DOT}${N} ${xsc}$(printf "%-8s" "$xst")${N}  ${WH}${xmt}${N}  ${xhc}$(printf "%-10.10s" "$xhbt")${N}  $(printf "%3s" "$xrc")" 64
+        row "$(printf "%-2s" "$xix") $(printf "%-20.20s" "$xnm") ${xsc}${DOT}${N} ${xsc}$(printf "%-7.7s" "$xsd")${N} ${WH}${xmt}${N} ${xhc}$(printf "%-7.7s" "$xhbt")${N} ${WH}$(printf "%6s" "$xlife")${N} ${xuc}$(printf "%4s" "${xpu}%")${N} $(printf "%3s" "$xrc")" 64
     done
 
     echo "$SEP"
@@ -255,10 +408,10 @@ frame() {
         xmk="$MK"
         if [ -z "$xl2" ]; then xtt=""; xmm=""; xmk=" "; fi
         case "$xmm" in
-            VANG*|HB\ im*|*that\ bai*) xmc=$RD ;;
-            RAM*|Restart*|HB:*)        xmc=$YE ;;
-            San*|Khoi*|Swap*)          xmc=$GR ;;
-            *)                         xmc=$WH ;;
+            VANG*|HB\ im*|*that\ bai*|Mat\ mang*) xmc=$RD ;;
+            RAM*|Restart*|HB:*|Net:*)             xmc=$YE ;;
+            San*|Khoi*|Swap*|Mang*|Log*)          xmc=$GR ;;
+            *)                                    xmc=$WH ;;
         esac
         row "${D}$(printf "%-8.8s" "$xtt")${N}  ${xmc}${xmk}${N} ${xmc}$(printf "%-52.52s" "$xmm")${N}" 64
     done
@@ -278,12 +431,51 @@ draw() {
     printf "%s" "${E}[J"
 }
 
-# cap nhat RSS song moi giay
+# lay mau RAM / nhiet / ghi log dinh ky
+tick_stats() {
+    tkn=$1
+    if [ $((tkn-LAST_TEMP)) -ge 10 ]; then read_temp; LAST_TEMP=$tkn; fi
+    if [ $((tkn-LAST_SPK)) -ge $SPARK_EVERY ]; then
+        meminfo
+        if [ ${MT:-0} -gt 0 ]; then
+            tku=$(( (MT-MA)*100/MT ))
+            HLIST="$HLIST $tku"
+            set -- $HLIST
+            while [ $# -gt $SPARK_W ]; do shift; done
+            HLIST="$*"
+        fi
+        LAST_SPK=$tkn
+    fi
+    if [ -n "$LOG_FILE" ] && [ $((tkn-LAST_LOG)) -ge $LOG_SAMPLE_EVERY ]; then
+        meminfo
+        for tkp in $PKGS; do
+            rd "$ST/$tkp.st" DOWN
+            if [ "$RV" = "ONLINE" ]; then
+                rd "$ST/$tkp.mem" ""
+                logcsv "$tkp" SAMPLE "$RV"
+            fi
+        done
+        logcsv "-" SAMPLE ""
+        LAST_LOG=$tkn
+    fi
+}
+
+# cap nhat so lieu song moi giay: RSS, thoi gian online, nhiet, sparkline
 live() {
+    lnow=$(date +%s)
+    ldt=$((lnow-LASTL))
+    if [ $ldt -gt 60 ]; then ldt=60; fi
+    if [ $ldt -lt 0 ]; then ldt=0; fi
+    LASTL=$lnow
     for lp in $PKGS; do
         rd "$ST/$lp.st" DOWN
-        if [ "$RV" = "ONLINE" ]; then memcalc "$lp"; fi
+        if [ "$RV" = "ONLINE" ]; then
+            memcalc "$lp"
+            rd "$ST/$lp.on" 0
+            echo $((${RV:-0}+ldt)) > "$ST/$lp.on"
+        fi
     done
+    tick_stats $lnow
 }
 
 # cho n giay, ve lai khung moi giay (tinh theo dong ho that)
@@ -306,6 +498,7 @@ launch() {
     ACT="Mo ${SNV} - cho game tai"
     date +%s > "$ST/$1.lt"
     setst "$1" STARTING
+    logcsv "$1" LAUNCH
     if [ -n "$JOIN_URI" ]; then
         am start -a android.intent.action.VIEW -d "$JOIN_URI" -p "$1" >/dev/null 2>&1
     else
@@ -359,7 +552,12 @@ start_all() {
         launch "$p"
         nap $LAUNCH_GAP
         protect "$p"
-        if alive "$p"; then setst "$p" ONLINE; else setst "$p" DOWN; fi
+        if alive "$p"; then
+            setst "$p" ONLINE
+        else
+            setst "$p" DOWN
+            logcsv "$p" LAUNCH_FAIL
+        fi
     done
 }
 
@@ -371,12 +569,22 @@ restart_one() {
     am force-stop "$1" 2>/dev/null
     sleep 2
     clear_cache "$1"
+    # mang vua co lai: gian lich de cac app khong tai cung luc
+    if [ ${REC_UNTIL:-0} -gt 0 ] && [ $(date +%s) -lt $REC_UNTIL ]; then
+        ACT="Mang vua co lai - gian lich mo ${SNV}"
+        nap $STAGGER_GAP
+    fi
     rd "$ST/$1.rc" 0
     echo $((${RV:-0}+1)) > "$ST/$1.rc"
     launch "$1"
     nap $LAUNCH_GAP
     protect "$1"
-    if alive "$1"; then setst "$1" ONLINE; else setst "$1" DOWN; fi
+    if alive "$1"; then
+        setst "$1" ONLINE
+    else
+        setst "$1" DOWN
+        logcsv "$1" LAUNCH_FAIL
+    fi
 }
 
 find_hb() {
@@ -427,27 +635,83 @@ FR=0
 ACT="Khoi dong..."
 SWAPINFO="tat"
 LOW=""
+HLIST=""
+LAST_SPK=0
+LAST_TEMP=0
+LAST_LOG=$TS
+LASTL=$TS
+TEMPC=""
+TEMPT=0
+TEMP_FILE=/sys/class/power_supply/battery/temp
+NETST="OK"
+GRACE_UNTIL=0
+REC_UNTIL=0
+MA=0
+MT=0
+OLD_BR=""
+OLD_BM=""
 total=$(echo $PKGS | wc -w)
 CC=ON; if [ "$CLEAR_CACHE" != "1" ]; then CC=OFF; fi
 JN=NO; if [ -n "$JOIN_URI" ]; then JN=YES; fi
 
 for p in $PKGS; do
-    if [ ${#p} -gt 22 ]; then
-        nm="~$(printf "%s" "$p" | tail -c 21)"
+    if [ ${#p} -gt 20 ]; then
+        nm="~$(printf "%s" "$p" | tail -c 19)"
     else
         nm=$p
     fi
     echo "$nm" > "$ST/$p.nm"
     setst "$p" DOWN
+    echo 0 > "$ST/$p.on"
 done
 for p in $PKGS; do refresh_user "$p"; done
 
 CUR=$(printf "\033[?25h")
 trap "exit 0" INT TERM
-trap "printf %s \"$CUR\"" EXIT
+trap cleanup EXIT
 printf "%s" "${E}[2J${E}[?25l"
 
 ev "Khoi dong - tim thay ${total} app"
+meminfo
+read_temp
+
+# log CSV
+if [ -n "$LOG_FILE" ]; then
+    if ! { : >> "$LOG_FILE"; } 2>/dev/null; then
+        LOG_FILE=/data/local/tmp/treo_log.csv
+    fi
+    if [ ! -s "$LOG_FILE" ]; then
+        echo "time,package,account,event,app_rss_mb,free_ram_mb,temp_c" > "$LOG_FILE" 2>/dev/null
+    fi
+    lsz=$(wc -c < "$LOG_FILE" 2>/dev/null)
+    if [ ${lsz:-0} -gt 3000000 ]; then
+        { head -n 1 "$LOG_FILE"; tail -n 20000 "$LOG_FILE"; } > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE"
+    fi
+    ev "Log CSV: $LOG_FILE"
+    logcsv "-" SCRIPT_START
+fi
+
+# giam nong / hao tai
+if [ "$LOW_BRIGHT" = "1" ]; then
+    OLD_BR=$(settings get system screen_brightness 2>/dev/null)
+    OLD_BM=$(settings get system screen_brightness_mode 2>/dev/null)
+    settings put system screen_brightness_mode 0 >/dev/null 2>&1
+    settings put system screen_brightness 1 >/dev/null 2>&1
+fi
+if [ "$MUTE" = "1" ]; then mute_all; fi
+
+# mang
+if [ "$NET_CHECK" = "1" ]; then
+    if net_ok || net_ok; then
+        NETST="OK"
+    else
+        NET_CHECK=0; NETST="OFF"
+        ev "Net: ping khong dung duoc - tat kiem tra mang"
+    fi
+else
+    NETST="OFF"
+fi
+
 if [ "$SWAP" = "1" ]; then setup_swap; fi
 stop_all
 start_all
@@ -464,10 +728,36 @@ while true; do
     loop=$((loop+1))
     now=$(date +%s)
 
+    # thu lay lai ten user cho app chua co
     if [ $((loop % 10)) -eq 1 ]; then
         for up in $PKGS; do
             if [ ! -s "$ST/$up.un" ]; then refresh_user "$up"; fi
         done
+    fi
+
+    # giu am luong o muc 0
+    if [ "$MUTE" = "1" ] && [ $((loop % 30)) -eq 0 ]; then mute_all; fi
+
+    # kiem tra mang: mat mang thi tam dung, tranh restart hang loat
+    if [ "$NET_CHECK" = "1" ]; then
+        if net_ok; then
+            if [ "$NETST" = "DOWN" ]; then
+                ev "Mang da co lai - gian lich mo app"
+                logcsv "-" NET_UP
+                REC_UNTIL=$(( $(date +%s) + RECOVER_WINDOW ))
+                GRACE_UNTIL=$(( $(date +%s) + RECOVER_GRACE ))
+            fi
+            NETST="OK"
+        else
+            if [ "$NETST" != "DOWN" ]; then
+                ev "Mat mang - tam dung kiem tra"
+                logcsv "-" NET_DOWN
+            fi
+            NETST="DOWN"
+            ACT="Mat mang - cho mang co lai"
+            nap $CHECK_EVERY
+            continue
+        fi
     fi
 
     ACT="Dang kiem tra app..."
@@ -476,6 +766,7 @@ while true; do
             setst "$p" DOWN
             sn "$p"
             ev "VANG $SNV - mo lai"
+            logcsv "$p" CRASH
             restart_one "$p"
             continue
         fi
@@ -500,9 +791,10 @@ while true; do
             last=${m:-0}
             if [ ${l:-0} -gt $last ]; then last=$l; fi
             age=$(( $(date +%s) - last ))
-            if [ $age -gt $HB_TIMEOUT ]; then
+            if [ $age -gt $HB_TIMEOUT ] && [ $(date +%s) -ge ${GRACE_UNTIL:-0} ]; then
                 sn "$p"
                 ev "HB im lang ${age}s - restart $SNV"
+                logcsv "$p" HB_STALE
                 restart_one "$p"
             fi
         fi
@@ -512,6 +804,7 @@ while true; do
     if [ $MA -lt $MIN_FREE_MB ]; then
         if [ -z "$LOW" ]; then
             ev "RAM thap: ${MA} MB"
+            logcsv "-" LOW_RAM
             LOW=1
         fi
     else
