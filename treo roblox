@@ -1,0 +1,538 @@
+#!/system/bin/sh
+# === CAU HINH ===
+JOIN_URI=""
+CHECK_EVERY=10
+LAUNCH_GAP=10
+MIN_FREE_MB=500
+ROTATE=0
+ROTATE_EVERY=120
+HB_TIMEOUT=300
+CLEAR_CACHE=1
+SWAP=1
+ZRAM_MB=2048
+
+ST=/data/local/tmp/treo_state
+# (tuy chon) ep ten tay: moi dong "ten.package tenroblox"
+UNAME_FILE=/data/local/tmp/treo_names.txt
+PKGS=$(pm list packages | grep -i "vip" | cut -d: -f2)
+
+if [ -z "$PKGS" ]; then
+    echo "[!] Khong tim thay package nao chua chu vip"
+    exit 1
+fi
+
+mkdir -p "$ST"
+rm -f "$ST"/*.st "$ST"/*.rc "$ST"/*.mem "$ST"/*.hbm "$ST"/*.lt "$ST"/*.nm "$ST"/*.un
+printf "\n\n\n\n\n" > "$ST/events"
+
+# === MAU & KY TU KHUNG ===
+E=$(printf "\033")
+N="${E}[0m"; B="${E}[1m"; D="${E}[90m"
+RD="${E}[91m"; GR="${E}[92m"; YE="${E}[93m"; CY="${E}[96m"; WH="${E}[97m"
+MG="${E}[95m"
+
+HL=$(printf "\342\225\220"); VL=$(printf "\342\225\221")
+TL=$(printf "\342\225\224"); TR=$(printf "\342\225\227")
+BL=$(printf "\342\225\232"); BR=$(printf "\342\225\235")
+ML=$(printf "\342\225\240"); MR=$(printf "\342\225\243")
+GF=$(printf "\342\226\210"); GE=$(printf "\342\226\221")
+DOT=$(printf "\342\227\217"); DIA=$(printf "\342\227\206")
+MK=$(printf "\342\226\270")
+
+# spinner (braille)
+S0=$(printf "\342\240\213"); S1=$(printf "\342\240\231"); S2=$(printf "\342\240\271")
+S3=$(printf "\342\240\270"); S4=$(printf "\342\240\274"); S5=$(printf "\342\240\264")
+S6=$(printf "\342\240\246"); S7=$(printf "\342\240\247"); S8=$(printf "\342\240\207")
+S9=$(printf "\342\240\217")
+
+# === TOI UU HE THONG ===
+settings put global window_animation_scale 0
+settings put global transition_animation_scale 0
+settings put global animator_duration_scale 0
+settings put global stay_on_while_plugged_in 7
+
+cmd deviceidle whitelist +com.termux >/dev/null 2>&1
+for p in $PKGS; do
+    cmd deviceidle whitelist +"$p" >/dev/null 2>&1
+    cmd appops set "$p" RUN_IN_BACKGROUND allow 2>/dev/null
+    cmd appops set "$p" RUN_ANY_IN_BACKGROUND allow 2>/dev/null
+done
+
+# === HAM HO TRO ===
+rep() {
+    r=""; q=0
+    while [ $q -lt $2 ]; do
+        r="$r$1"
+        q=$((q+1))
+    done
+    printf "%s" "$r"
+}
+
+LN=$(rep "$HL" 66)
+TOP="${CY}${TL}${LN}${TR}${N}"
+SEP="${CY}${ML}${LN}${MR}${N}"
+BOT="${CY}${BL}${LN}${BR}${N}"
+
+row() {
+    pad=$(( 64 - $2 ))
+    sp=""
+    if [ $pad -gt 0 ]; then
+        sp=$(printf "%${pad}s" "")
+    fi
+    printf "%s%s%s %s%s%s %s%s%s\n" "$CY" "$VL" "$N" "$1" "$N" "$sp" "$CY" "$VL" "$N"
+}
+
+ev() {
+    echo "$(date +%H:%M:%S) $1" >> "$ST/events"
+}
+
+rd() {
+    RV="$2"
+    if [ -f "$1" ]; then
+        read -r RV < "$1"
+    fi
+}
+
+setst() {
+    echo "$2" > "$ST/$1.st"
+}
+
+sn() {
+    rd "$ST/$1.nm" "$1"
+    SNV=$RV
+    rd "$ST/$1.un" ""
+    if [ -n "$RV" ]; then SNV=$RV; fi
+}
+
+# lay ten user Roblox cua package $1 (in ra stdout, rong neu khong thay)
+user_of() {
+    uo=""
+    if [ -f "$UNAME_FILE" ]; then
+        uo=$(grep -E "^$1[ =]" "$UNAME_FILE" 2>/dev/null | head -1 | sed -E 's/^[^ =]+[ =]+//')
+    fi
+    if [ -z "$uo" ]; then
+        for uf in /data/data/$1/files/appData/LocalStorage/appStorage.json $(find /data/data/$1 -maxdepth 6 -name appStorage.json 2>/dev/null | head -2); do
+            if [ -f "$uf" ]; then
+                uo=$(grep -o '"Username" *: *"[^"]*"' "$uf" 2>/dev/null | head -1 | sed 's/.*: *"//; s/"$//')
+                if [ -n "$uo" ]; then break; fi
+            fi
+        done
+    fi
+    if [ -z "$uo" ]; then
+        uo=$(grep -rhoi 'name="[^"]*user[^"]*name[^"]*">[^<]*<' /data/data/$1/shared_prefs 2>/dev/null | head -1 | sed 's/.*">//; s/<$//')
+    fi
+    echo "$uo" | grep -E '^[A-Za-z0-9_]{3,20}$'
+}
+
+refresh_user() {
+    un=$(user_of "$1")
+    if [ -n "$un" ]; then echo "$un" > "$ST/$1.un"; fi
+}
+
+meminfo() {
+    while read -r k v u; do
+        case "$k" in
+            MemTotal:) MT=$((v/1024)) ;;
+            MemAvailable:) MA=$((v/1024)) ;;
+        esac
+    done < /proc/meminfo
+}
+
+# bar <phan_tram> <do_rong>  ->  $bf (day) $be (trong)
+bar() {
+    bn=$(( $1 * $2 / 100 ))
+    if [ $bn -gt $2 ]; then bn=$2; fi
+    if [ $bn -lt 0 ]; then bn=0; fi
+    bf=""; be=""; bi=0
+    while [ $bi -lt $2 ]; do
+        if [ $bi -lt $bn ]; then
+            bf="$bf$GF"
+        else
+            be="$be$GE"
+        fi
+        bi=$((bi+1))
+    done
+}
+
+frame() {
+    xnow=$(date +%s)
+    xup=$((xnow-TS))
+    xupf=$(printf "%02d:%02d:%02d" $((xup/3600)) $((xup%3600/60)) $((xup%60)))
+    xclk=$(date +%H:%M:%S)
+
+    xnup=0
+    for xp in $PKGS; do
+        rd "$ST/$xp.st" DOWN
+        if [ "$RV" = "ONLINE" ]; then xnup=$((xnup+1)); fi
+    done
+
+    if [ $xnup -eq $total ]; then xanc=$GR
+    elif [ $xnup -eq 0 ]; then xanc=$RD
+    else xanc=$YE
+    fi
+
+    meminfo
+    if [ $MT -gt 0 ]; then xused=$(( (MT-MA)*100/MT )); else xused=0; fi
+    if [ $xused -lt 70 ]; then xbc=$GR
+    elif [ $xused -lt 85 ]; then xbc=$YE
+    else xbc=$RD
+    fi
+    bar $xused 20; rbf=$bf; rbe=$be
+
+    # dem nguoc lan kiem tra tiep theo
+    if [ -n "$CD" ] && [ ${NT:-0} -gt 0 ]; then
+        xnp=$(( (NT-CD)*100/NT )); xnc=$CY
+        xcdt="tiep theo sau ${CD}s"
+    else
+        xnp=100; xnc=$YE
+        xcdt="dang xu ly..."
+    fi
+    bar $xnp 20; nbf=$bf; nbe=$be
+
+    # spinner + mau phase
+    eval "xsp=\$S$((FR%10))"
+    case "$PHASE" in
+        "GIAM SAT") xpc=$GR ;;
+        RESTART)    xpc=$YE ;;
+        *)          xpc=$CY ;;
+    esac
+    xph=$(printf "%-9.9s" "$PHASE")
+
+    echo "$TOP"
+    row "${B}${MG}${DIA}${N} ${B}${WH}ROBLOX AFK MANAGER${N}$(printf "%13s" "")${D}${xclk}${N}$(printf "%12s" "")${B}${xpc}${xsp}${N} ${B}${xpc}${xph}${N}" 64
+    echo "$SEP"
+    row "${D}UPTIME${N} ${B}${WH}${xupf}${N}    ${D}APPS${N} ${B}${xanc}$(printf "%-5s" "${xnup}/${total}")${N}" 29
+    row "${D}RAM${N}  ${D}[${N}${xbc}${rbf}${N}${D}${rbe}]${N}  ${xbc}$(printf "%3s%%" "$xused")${N}  ${D}FREE${N} ${B}${WH}$(printf "%5s" "$MA")${N} ${D}/${N} ${WH}$(printf "%5s" "$MT")${N} ${D}MB${N}" 56
+    row "${D}SWAP${N} ${WH}$(printf "%-11.11s" "$SWAPINFO")${N}   ${D}CACHE${N} ${WH}$(printf "%-3s" "$CC")${N}   ${D}HB${N} ${WH}$(printf "%-5s" "${HB_TIMEOUT}s")${N}   ${D}JOIN${N} ${WH}$(printf "%-3s" "$JN")${N}" 50
+    row "${D}NOW${N}   ${B}${CY}$(printf "%-58.58s" "$ACT")${N}" 64
+    echo "$SEP"
+    row "${D}$(printf "%-2s  %-22s  %-10s  %7s  %-10s  %3s" "#" "ACCOUNT" "STATE" "RSS" "HEARTBEAT" "RST")${N}" 64
+
+    xix=0
+    for xp in $PKGS; do
+        xix=$((xix+1))
+        rd "$ST/$xp.nm" "$xp"; xnm=$RV
+        rd "$ST/$xp.un" ""; if [ -n "$RV" ]; then xnm=$RV; fi
+        rd "$ST/$xp.st" DOWN; xst=$RV
+        case "$xst" in
+            ONLINE) xsc=$GR ;;
+            DOWN)   xsc=$RD ;;
+            *)      xsc=$YE ;;
+        esac
+
+        rd "$ST/$xp.mem" ""; xmem=$RV
+        if [ -n "$xmem" ]; then xmt=$(printf "%4s MB" "$xmem"); else xmt=$(printf "%7s" "-"); fi
+
+        rd "$ST/$xp.hbm" ""; xm=$RV
+        rd "$ST/$xp.lt" 0; xl=$RV
+        if [ -z "$xm" ]; then
+            xhbt="n/a"; xhc=$D
+        elif [ $xm -ge ${xl:-0} ]; then
+            xa=$((xnow-xm))
+            xhbt="OK ${xa}s"
+            if [ $xa -gt $HB_TIMEOUT ]; then xhbt="STALE ${xa}s"; xhc=$RD
+            elif [ $xa -gt 90 ]; then xhc=$YE
+            else xhc=$GR
+            fi
+        else
+            xa=$((xnow-${xl:-0}))
+            if [ -n "$JOIN_URI" ] && [ $xa -gt $HB_TIMEOUT ]; then
+                xhbt="STALE ${xa}s"; xhc=$RD
+            else
+                xhbt="waiting"; xhc=$YE
+            fi
+        fi
+
+        rd "$ST/$xp.rc" 0; xrc=$RV
+        row "$(printf "%-2s" "$xix")  $(printf "%-22.22s" "$xnm")  ${xsc}${DOT}${N} ${xsc}$(printf "%-8s" "$xst")${N}  ${WH}${xmt}${N}  ${xhc}$(printf "%-10.10s" "$xhbt")${N}  $(printf "%3s" "$xrc")" 64
+    done
+
+    echo "$SEP"
+    row "${B}${CY}RECENT EVENTS${N}" 13
+    tail -n 5 "$ST/events" | while IFS= read -r xl2; do
+        xtt=${xl2%% *}
+        xmm=${xl2#* }
+        xmk="$MK"
+        if [ -z "$xl2" ]; then xtt=""; xmm=""; xmk=" "; fi
+        case "$xmm" in
+            VANG*|HB\ im*|*that\ bai*) xmc=$RD ;;
+            RAM*|Restart*|HB:*)        xmc=$YE ;;
+            San*|Khoi*|Swap*)          xmc=$GR ;;
+            *)                         xmc=$WH ;;
+        esac
+        row "${D}$(printf "%-8.8s" "$xtt")${N}  ${xmc}${xmk}${N} ${xmc}$(printf "%-52.52s" "$xmm")${N}" 64
+    done
+
+    echo "$SEP"
+    row "${D}Ctrl+C de dung${N}$(printf "%8s" "")${xnc}${nbf}${N}${D}${nbe}${N}  ${WH}$(printf "%-20s" "$xcdt")${N}" 64
+    echo "$BOT"
+}
+
+draw() {
+    FR=$((FR+1))
+    frame > "$ST/frame.tmp"
+    printf "%s" "${E}[H"
+    while IFS= read -r xln; do
+        printf "%s%s\n" "$xln" "${E}[K"
+    done < "$ST/frame.tmp"
+    printf "%s" "${E}[J"
+}
+
+# cap nhat RSS song moi giay
+live() {
+    for lp in $PKGS; do
+        rd "$ST/$lp.st" DOWN
+        if [ "$RV" = "ONLINE" ]; then memcalc "$lp"; fi
+    done
+}
+
+# cho n giay, ve lai khung moi giay (tinh theo dong ho that)
+nap() {
+    NT=$1
+    ne=$(( $(date +%s) + $1 ))
+    while true; do
+        nn=$(date +%s)
+        CD=$((ne-nn))
+        if [ $CD -le 0 ]; then break; fi
+        live
+        draw
+        sleep 1
+    done
+    CD=""
+}
+
+launch() {
+    sn "$1"
+    ACT="Mo ${SNV} - cho game tai"
+    date +%s > "$ST/$1.lt"
+    setst "$1" STARTING
+    if [ -n "$JOIN_URI" ]; then
+        am start -a android.intent.action.VIEW -d "$JOIN_URI" -p "$1" >/dev/null 2>&1
+    else
+        monkey -p "$1" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    fi
+}
+
+alive() { [ -n "$(pidof "$1")" ]; }
+
+protect() {
+    for pid in $(pidof "$1"); do
+        { echo -800 > /proc/$pid/oom_score_adj; } 2>/dev/null
+    done
+}
+
+rss_of() {
+    while read -r k v u; do
+        if [ "$k" = "VmRSS:" ]; then echo "$v"; break; fi
+    done 2>/dev/null < /proc/$1/status
+}
+
+memcalc() {
+    s=0
+    for pid in $(pidof "$1"); do
+        v=$(rss_of $pid)
+        s=$((s+${v:-0}))
+    done
+    echo $((s/1024)) > "$ST/$1.mem"
+}
+
+clear_cache() {
+    if [ "$CLEAR_CACHE" = "1" ]; then
+        rm -rf /data/data/$1/cache/* /sdcard/Android/data/$1/cache/* 2>/dev/null
+    fi
+}
+
+stop_all() {
+    ACT="Dung tat ca app..."
+    for p in $PKGS; do
+        am force-stop "$p" 2>/dev/null
+        setst "$p" RESTART
+    done
+    draw
+    sleep 3
+    ACT="Don cache..."
+    for p in $PKGS; do clear_cache "$p"; done
+}
+
+start_all() {
+    for p in $PKGS; do
+        launch "$p"
+        nap $LAUNCH_GAP
+        protect "$p"
+        if alive "$p"; then setst "$p" ONLINE; else setst "$p" DOWN; fi
+    done
+}
+
+restart_one() {
+    setst "$1" RESTART
+    sn "$1"
+    ACT="Dong ${SNV}..."
+    draw
+    am force-stop "$1" 2>/dev/null
+    sleep 2
+    clear_cache "$1"
+    rd "$ST/$1.rc" 0
+    echo $((${RV:-0}+1)) > "$ST/$1.rc"
+    launch "$1"
+    nap $LAUNCH_GAP
+    protect "$1"
+    if alive "$1"; then setst "$1" ONLINE; else setst "$1" DOWN; fi
+}
+
+find_hb() {
+    f=$(cat "$ST/$1.hb" 2>/dev/null)
+    if [ -n "$f" ] && [ -f "$f" ]; then echo "$f"; return 0; fi
+    if [ $((loop % 10)) -ne 1 ]; then return 0; fi
+    for d in /data/media/0/Android/data/$1 /sdcard/Android/data/$1 /data/data/$1; do
+        if [ -d "$d" ]; then
+            f=$(find "$d" -maxdepth 7 -name hb.txt 2>/dev/null | head -1)
+            if [ -n "$f" ]; then
+                echo "$f" > "$ST/$1.hb"
+                echo "$f"
+                return 0
+            fi
+        fi
+    done
+}
+
+setup_swap() {
+    if [ -n "$(tail -n +2 /proc/swaps 2>/dev/null)" ]; then
+        SWAPINFO="co san"; ev "Swap: da co san"; return 0
+    fi
+    zd=""
+    for z in /dev/block/zram0 /dev/zram0; do
+        if [ -b "$z" ]; then zd=$z; fi
+    done
+    if [ -z "$zd" ] || [ ! -d /sys/block/zram0 ]; then
+        SWAPINFO="khong co"; ev "Swap: may khong co zram"; return 0
+    fi
+    { echo 1 > /sys/block/zram0/reset; } 2>/dev/null
+    { echo lz4 > /sys/block/zram0/comp_algorithm; } 2>/dev/null
+    { echo ${ZRAM_MB}M > /sys/block/zram0/disksize; } 2>/dev/null
+    if mkswap "$zd" >/dev/null 2>&1 && swapon "$zd" 2>/dev/null; then
+        { echo 100 > /proc/sys/vm/swappiness; } 2>/dev/null
+        SWAPINFO="zram ${ZRAM_MB}MB"; ev "Swap: da bat zram ${ZRAM_MB}MB"
+    else
+        SWAPINFO="loi"; ev "Swap: bat zram that bai"
+    fi
+}
+
+# === KHOI CHAY ===
+TS=$(date +%s)
+t0=$TS
+PHASE="KHOI DONG"
+CD=""
+NT=0
+FR=0
+ACT="Khoi dong..."
+SWAPINFO="tat"
+LOW=""
+total=$(echo $PKGS | wc -w)
+CC=ON; if [ "$CLEAR_CACHE" != "1" ]; then CC=OFF; fi
+JN=NO; if [ -n "$JOIN_URI" ]; then JN=YES; fi
+
+for p in $PKGS; do
+    if [ ${#p} -gt 22 ]; then
+        nm="~$(printf "%s" "$p" | tail -c 21)"
+    else
+        nm=$p
+    fi
+    echo "$nm" > "$ST/$p.nm"
+    setst "$p" DOWN
+done
+for p in $PKGS; do refresh_user "$p"; done
+
+CUR=$(printf "\033[?25h")
+trap "exit 0" INT TERM
+trap "printf %s \"$CUR\"" EXIT
+printf "%s" "${E}[2J${E}[?25l"
+
+ev "Khoi dong - tim thay ${total} app"
+if [ "$SWAP" = "1" ]; then setup_swap; fi
+stop_all
+start_all
+
+t0=$(date +%s)
+lr=$t0
+idx=0
+loop=0
+PHASE="GIAM SAT"
+ev "San sang - bat dau giam sat"
+
+# === VONG LAP CHINH ===
+while true; do
+    loop=$((loop+1))
+    now=$(date +%s)
+
+    if [ $((loop % 10)) -eq 1 ]; then
+        for up in $PKGS; do
+            if [ ! -s "$ST/$up.un" ]; then refresh_user "$up"; fi
+        done
+    fi
+
+    ACT="Dang kiem tra app..."
+    for p in $PKGS; do
+        if ! alive "$p"; then
+            setst "$p" DOWN
+            sn "$p"
+            ev "VANG $SNV - mo lai"
+            restart_one "$p"
+            continue
+        fi
+        setst "$p" ONLINE
+        protect "$p"
+        memcalc "$p"
+
+        hb=$(find_hb "$p")
+        if [ -z "$hb" ]; then
+            : > "$ST/$p.hbm"
+            if [ $loop -eq 11 ]; then
+                sn "$p"
+                ev "HB: chua thay hb.txt - $SNV"
+            fi
+            continue
+        fi
+
+        m=$(stat -c %Y "$hb" 2>/dev/null)
+        echo "$m" > "$ST/$p.hbm"
+        l=$(cat "$ST/$p.lt" 2>/dev/null)
+        if [ -n "$JOIN_URI" ] || [ ${m:-0} -ge ${l:-0} ]; then
+            last=${m:-0}
+            if [ ${l:-0} -gt $last ]; then last=$l; fi
+            age=$(( $(date +%s) - last ))
+            if [ $age -gt $HB_TIMEOUT ]; then
+                sn "$p"
+                ev "HB im lang ${age}s - restart $SNV"
+                restart_one "$p"
+            fi
+        fi
+    done
+
+    meminfo
+    if [ $MA -lt $MIN_FREE_MB ]; then
+        if [ -z "$LOW" ]; then
+            ev "RAM thap: ${MA} MB"
+            LOW=1
+        fi
+    else
+        LOW=""
+    fi
+
+    if [ "$ROTATE" = "1" ] && [ $((now-lr)) -ge $ROTATE_EVERY ]; then
+        idx=$(( idx % total + 1 ))
+        set -- $PKGS
+        eval "cur=\${$idx}"
+        monkey -p "$cur" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+        lr=$now
+    fi
+
+    tail -n 40 "$ST/events" > "$ST/ev.tmp"
+    mv "$ST/ev.tmp" "$ST/events"
+
+    if [ -n "$LOW" ]; then
+        ACT="RAM thap (${MA} MB) - dang giam sat"
+    else
+        ACT="Moi thu on dinh - cho lan kiem tra ke tiep"
+    fi
+    nap $CHECK_EVERY
+done
